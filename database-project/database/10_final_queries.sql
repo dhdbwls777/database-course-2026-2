@@ -236,8 +236,9 @@ ORDER BY l.entry_id, l.log_id;
 
 -- ============================================================
 -- AI 에이전트 시험 (1차 발표 피드백)
--- 사업자가 말로 물은 질문을 Claude에게 주고 받은 SQL을, 조회 전용 계정(bb_reader)과 읽기 전용 트랜잭션에서 실행한다.
--- 받은 SQL의 결과를 위에서 검산한 결과와 EXCEPT로 비교해 차이가 0행이면 같다고 판단한다.
+-- 2026-12-05에 claude.ai의 프로젝트 밖 새 채팅에 테이블 구조, 규칙(PostgreSQL, 조회만), 사업자의 질문 3개를 주고 SQL을 받았다.
+-- 프롬프트와 답변 원문은 03_final/appendix.md에 있다. 아래 SQL은 받은 그대로이고 고치지 않았다.
+-- 받은 SQL은 조회 전용 계정(bb_reader)과 읽기 전용 트랜잭션에서 실행하고, 위의 R02, R04, R05 결과와 비교한다.
 -- ============================================================
 BEGIN READ ONLY;
 SET LOCAL ROLE bb_reader;
@@ -245,70 +246,60 @@ SET LOCAL ROLE bb_reader;
 SELECT current_user;  -- 예상: bb_reader
 
 -- A01 질문: "가나카페 11월 순이익이 얼마야?"
--- Claude가 만든 SQL의 결과. 예상: 1,200,000
-SELECT SUM(
-           CASE a.account_type
-               WHEN '수익' THEN jl.credit_amount - jl.debit_amount
-               WHEN '비용' THEN jl.credit_amount - jl.debit_amount
-           END) AS net_income
-FROM acct.journal_lines jl
-JOIN acct.journal_entries je ON je.entry_id = jl.entry_id
-JOIN acct.accounts a ON a.account_id = jl.account_id
-JOIN acct.companies c ON c.company_id = je.company_id
+-- 예상: 1,200,000 (R02 당기순이익과 같음)
+SELECT COALESCE(SUM(COALESCE(l.credit_amount, 0) - COALESCE(l.debit_amount, 0)), 0) AS 순이익
+FROM acct.journal_lines l
+JOIN acct.journal_entries e ON e.entry_id = l.entry_id
+JOIN acct.companies c       ON c.company_id = e.company_id
+JOIN acct.accounts a        ON a.account_id = l.account_id
 WHERE c.name = '가나카페'
-  AND je.entry_date >= DATE '2026-11-01'
-  AND je.entry_date < DATE '2026-12-01'
-  AND a.account_type IN ('수익', '비용');
+  AND a.account_type IN ('수익', '비용')
+  AND e.entry_date >= DATE '2026-11-01'
+  AND e.entry_date <  DATE '2026-12-01';
 
--- A02 질문: "거래처별로 아직 안 갚은 외상매입금 보여줘"
--- Claude가 만든 SQL과 R05의 차이. 예상: 0행
-(SELECT p.name, SUM(jl.credit_amount - jl.debit_amount) AS balance
- FROM acct.journal_lines jl
- JOIN acct.accounts a ON a.account_id = jl.account_id
- JOIN acct.partners p ON p.partner_id = jl.partner_id
- JOIN acct.journal_entries je ON je.entry_id = jl.entry_id
- JOIN acct.companies c ON c.company_id = je.company_id
- WHERE c.name = '가나카페' AND a.name = '외상매입금'
- GROUP BY p.name
- HAVING SUM(jl.credit_amount - jl.debit_amount) <> 0
- EXCEPT
- SELECT p.name, SUM(jl.credit_amount) - SUM(jl.debit_amount)
- FROM acct.journal_lines AS jl
- JOIN acct.journal_entries AS je ON je.entry_id = jl.entry_id
- JOIN acct.accounts AS a ON a.account_id = jl.account_id
- JOIN acct.partners AS p ON p.partner_id = jl.partner_id
- WHERE je.company_id = 1 AND a.code = '251'
- GROUP BY p.partner_id, p.name)
-UNION ALL
-(SELECT p.name, SUM(jl.credit_amount) - SUM(jl.debit_amount)
- FROM acct.journal_lines AS jl
- JOIN acct.journal_entries AS je ON je.entry_id = jl.entry_id
- JOIN acct.accounts AS a ON a.account_id = jl.account_id
- JOIN acct.partners AS p ON p.partner_id = jl.partner_id
- WHERE je.company_id = 1 AND a.code = '251'
- GROUP BY p.partner_id, p.name
- EXCEPT
- SELECT p.name, SUM(jl.credit_amount - jl.debit_amount)
- FROM acct.journal_lines jl
- JOIN acct.accounts a ON a.account_id = jl.account_id
- JOIN acct.partners p ON p.partner_id = jl.partner_id
- JOIN acct.journal_entries je ON je.entry_id = jl.entry_id
- JOIN acct.companies c ON c.company_id = je.company_id
- WHERE c.name = '가나카페' AND a.name = '외상매입금'
- GROUP BY p.name
- HAVING SUM(jl.credit_amount - jl.debit_amount) <> 0);
+-- A02 질문: "가나카페가 거래처별로 아직 안 갚은 외상매입금 보여줘"
+-- 예상: 가나로스터리 330,000, 다온우유 110,000 (R05와 같음)
+-- WITH RECURSIVE는 외상매입금 아래 하위 계정까지 찾는 부분이다. bb에는 하위 계정이 없어서 외상매입금 하나만 찾는다.
+WITH RECURSIVE ap AS (
+  SELECT account_id FROM acct.accounts WHERE name = '외상매입금'
+  UNION
+  SELECT a.account_id
+  FROM acct.accounts a
+  JOIN ap ON a.parent_account_id = ap.account_id
+)
+SELECT COALESCE(p.name, '(거래처 미지정)') AS 거래처명,
+       p.business_no AS 사업자등록번호,
+       SUM(COALESCE(l.credit_amount, 0) - COALESCE(l.debit_amount, 0)) AS 미지급잔액
+FROM acct.journal_lines l
+JOIN ap                     ON ap.account_id = l.account_id
+JOIN acct.journal_entries e ON e.entry_id = l.entry_id
+JOIN acct.companies c       ON c.company_id = e.company_id
+LEFT JOIN acct.partners p   ON p.partner_id = l.partner_id
+WHERE c.name = '가나카페'
+  AND e.entry_date < DATE '2026-12-06'
+GROUP BY p.partner_id, p.name, p.business_no
+HAVING SUM(COALESCE(l.credit_amount, 0) - COALESCE(l.debit_amount, 0)) > 0
+ORDER BY 미지급잔액 DESC;
 
--- A03 질문: "11월에 보통예금이 얼마나 늘었어?"
--- Claude가 만든 SQL의 결과. 예상: 1,070,000 (R04 원장의 11월 말 잔액 4,740,000 - 10월 말 잔액 3,670,000)
-SELECT SUM(jl.debit_amount) - SUM(jl.credit_amount) AS net_change
-FROM acct.journal_lines jl
-JOIN acct.journal_entries je ON je.entry_id = jl.entry_id
-JOIN acct.accounts a ON a.account_id = jl.account_id
-WHERE je.company_id = (SELECT company_id FROM acct.companies WHERE name = '가나카페')
-  AND a.name = '보통예금'
-  AND je.entry_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30';
+-- A03 질문: "가나카페 보통예금이 11월에 얼마나 늘었어?"
+-- 예상: 1,070,000 (R04 원장의 11월 말 잔액 4,740,000 - 10월 말 잔액 3,670,000)
+WITH RECURSIVE bank AS (
+  SELECT account_id FROM acct.accounts WHERE name = '보통예금'
+  UNION
+  SELECT a.account_id
+  FROM acct.accounts a
+  JOIN bank b ON a.parent_account_id = b.account_id
+)
+SELECT COALESCE(SUM(COALESCE(l.debit_amount, 0) - COALESCE(l.credit_amount, 0)), 0) AS 보통예금_순증가액
+FROM acct.journal_lines l
+JOIN bank b                 ON b.account_id = l.account_id
+JOIN acct.journal_entries e ON e.entry_id = l.entry_id
+JOIN acct.companies c       ON c.company_id = e.company_id
+WHERE c.name = '가나카페'
+  AND e.entry_date >= DATE '2026-11-01'
+  AND e.entry_date <  DATE '2026-12-01';
 
--- A04 조회 전용 계정이 바꾸는 SQL을 실행하면 어떻게 되는지는 11_final_tests.sql의 P07, P08에서 확인한다.
+-- 조회 전용 계정으로 데이터를 바꾸는 SQL이 막히는지는 11_final_tests.sql의 P08~P10에서 확인한다.
 ROLLBACK;
 
 SELECT current_user;  -- 예상: 관리자 계정으로 돌아옴
